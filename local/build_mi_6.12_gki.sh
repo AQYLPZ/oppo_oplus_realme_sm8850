@@ -302,28 +302,44 @@ fi
 KSU_VERSION="none"
 case "$KSU_TYPE" in
   kowsu)
-    echo ">>> 集成 KowSU (KOWX712/KernelSU master)..."
-    curl -LSs "https://raw.githubusercontent.com/KOWX712/KernelSU/master/kernel/setup.sh" | bash -s master
-    [[ -d KernelSU ]] && KSU_VERSION=$(expr $(git -C KernelSU rev-list --count HEAD 2>/dev/null || echo 5000) + 30000)
+    echo ">>> 集成 KowSU (KOWX712/KernelSU master，适配 MidoriSU 管理器签名)..."
+    git clone --branch master https://github.com/KOWX712/KernelSU.git KernelSU
+    bash KernelSU/kernel/setup.sh master
+    if [[ -d KernelSU ]]; then
+      KSU_VERSION=$(expr $(git -C KernelSU rev-list --count HEAD 2>/dev/null || echo 5000) + 30000)
+      sed -i '/^ccflags-y.*KSU_KERNEL_DIR/c\ccflags-y += -I$(srctree)/$(src) -I$(srctree)/$(src)/include -I$(src) -I$(src)/include' KernelSU/kernel/Kbuild || true
+      sed -E -i 's|^[[:space:]]*KSU_PACKAGE_NAME[[:space:]]*[:?]*=.*|KSU_PACKAGE_NAME := com.midori.supermanager|g' KernelSU/kernel/Kbuild || true
+      sed -E -i 's|^[[:space:]]*KSU_EXPECTED_SIZE[[:space:]]*[:?]*=.*|KSU_EXPECTED_SIZE := 0x368|g' KernelSU/kernel/Kbuild || true
+      sed -E -i 's|^[[:space:]]*KSU_EXPECTED_HASH[[:space:]]*[:?]*=.*|KSU_EXPECTED_HASH := b9ee6759de4794f954883458b722b97ae6527cb7709a051db9a2348c0eea1e42|g' KernelSU/kernel/Kbuild || true
+    fi
     ;;
   xxksu)
-    echo ">>> 集成 xxKSU (RexxSU/KernelSU rebase)..."
-    curl -LSs "https://raw.githubusercontent.com/RexxSU/KernelSU/rebase/kernel/setup.sh" | bash -s rebase
-    [[ -d KernelSU ]] && KSU_VERSION=$(expr $(git -C KernelSU rev-list --count HEAD 2>/dev/null || echo 5000) + 30000)
+    echo ">>> 集成 xxKSU (RexxSU/KernelSU rebase，适配 MidoriSU 管理器签名)..."
+    git clone --branch rebase https://github.com/RexxSU/KernelSU.git KernelSU
+    bash KernelSU/kernel/setup.sh rebase
+    if [[ -d KernelSU ]]; then
+      KSU_VERSION=$(expr $(git -C KernelSU rev-list --count HEAD 2>/dev/null || echo 5000) + 30000)
+      sed -i '/^ccflags-y.*KSU_KERNEL_DIR/c\ccflags-y += -I$(srctree)/$(src) -I$(srctree)/$(src)/include -I$(src) -I$(src)/include' KernelSU/kernel/Kbuild || true
+      sed -E -i 's|^[[:space:]]*KSU_PACKAGE_NAME[[:space:]]*[:?]*=.*|KSU_PACKAGE_NAME := com.midori.supermanager|g' KernelSU/kernel/Kbuild || true
+      sed -E -i 's|^[[:space:]]*KSU_EXPECTED_SIZE[[:space:]]*[:?]*=.*|KSU_EXPECTED_SIZE := 0x368|g' KernelSU/kernel/Kbuild || true
+      sed -E -i 's|^[[:space:]]*KSU_EXPECTED_HASH[[:space:]]*[:?]*=.*|KSU_EXPECTED_HASH := b9ee6759de4794f954883458b722b97ae6527cb7709a051db9a2348c0eea1e42|g' KernelSU/kernel/Kbuild || true
+    fi
     ;;
   bakasu)
     echo ">>> 集成 BakaSU (Baka-SU/BakaSU main)..."
-    curl -LSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/refs/heads/main/kernel/setup.sh" | bash -s main
+    git clone --branch main https://github.com/Baka-SU/BakaSU.git KernelSU
+    bash KernelSU/kernel/setup.sh main
     echo 'CONFIG_KSU_FULL_NAME_FORMAT="%TAG_NAME%-%COMMIT_SHA%@mi-gki"' >> ./common/arch/arm64/configs/gki_defconfig
     [[ -d KernelSU ]] && KSU_VERSION=$(expr $(git -C KernelSU rev-list --count HEAD 2>/dev/null || echo 5000) + 30700)
     ;;
   ksunext)
     echo ">>> 集成 KernelSU Next (pershoot dev-susfs)..."
-    curl -LSs "https://raw.githubusercontent.com/pershoot/KernelSU-Next/refs/heads/dev-susfs/kernel/setup.sh" | bash -s dev-susfs
+    curl -4 --retry 5 --retry-delay 3 --connect-timeout 15 -LSs \
+      "https://raw.githubusercontent.com/pershoot/KernelSU-Next/refs/heads/dev-susfs/kernel/setup.sh" | bash -s dev-susfs
     (
       cd KernelSU-Next
       rm -rf .git
-      KSU_VERSION=$(expr $(curl -sI "https://api.github.com/repos/pershoot/KernelSU-Next/commits?sha=dev&per_page=1" | grep -i "link:" | sed -n 's/.*page=\([0-9]*\)>; rel="last".*/\1/p') + 30000 2>/dev/null || echo 32000)
+      KSU_VERSION=$(expr $(curl -4 -sI "https://api.github.com/repos/pershoot/KernelSU-Next/commits?sha=dev&per_page=1" | grep -i "link:" | sed -n 's/.*page=\([0-9]*\)>; rel="last".*/\1/p') + 30000 2>/dev/null || echo 32000)
       sed -i "s/KSU_VERSION_FALLBACK := 1/KSU_VERSION_FALLBACK := ${KSU_VERSION}/g" kernel/Kbuild || true
     )
     KSU_VERSION="$(grep -oE 'KSU_VERSION_FALLBACK := [0-9]+' KernelSU-Next/kernel/Kbuild 2>/dev/null | awk '{print $3}' || echo 32000)"
@@ -331,7 +347,8 @@ case "$KSU_TYPE" in
     ;;
   ksu)
     echo ">>> 集成官方 KernelSU (tiann/KernelSU main)..."
-    curl -LSs "https://raw.githubusercontent.com/tiann/KernelSU/refs/heads/main/kernel/setup.sh" | bash -s main
+    git clone --branch main https://github.com/tiann/KernelSU.git KernelSU
+    bash KernelSU/kernel/setup.sh main
     KSU_VERSION=$(expr $(git -C KernelSU rev-list --count HEAD 2>/dev/null || echo 5000) + 30000)
     sed -i "s/DKSU_VERSION=16/DKSU_VERSION=${KSU_VERSION}/" KernelSU/kernel/Kbuild || true
     ;;
@@ -523,7 +540,8 @@ fi
 if [[ "$BBG_ENABLE" == [yY] ]]; then
   echo ">>> 启用内核级基带保护 (BBG)..."
   echo "CONFIG_BBG=y" >> "$DEFCONFIG"
-  curl -sSL https://github.com/cctv18/Baseband-guard/raw/master/setup.sh | bash
+  git clone --depth=1 https://github.com/cctv18/Baseband-guard.git "$BUILD_DIR/Baseband-guard"
+  bash "$BUILD_DIR/Baseband-guard/setup.sh"
   sed -i '/^config LSM$/,/^help$/{ /^[[:space:]]*default/ { /baseband_guard/! s/selinux/selinux,baseband_guard/ } }' security/Kconfig
 fi
 
@@ -555,6 +573,9 @@ export LIBCLANG_PATH="$TOOLCHAIN_DIR/clang19/lib"
 export LLVM=1 LLVM_IAS=1 ARCH=arm64 SUBARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-
 export LD=ld.lld HOSTLD=ld.lld AR=llvm-ar NM=llvm-nm AS=clang READELF=llvm-readelf
 export OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump OBJSIZE=llvm-size STRIP=llvm-strip
+
+# 移除 Clang -Werror=unused-command-line-argument，避免 Rust/prefix-map 编译报错（同步 cctv18 修复）
+sed -i 's/^CLANG_FLAGS[[:space:]]*+=[[:space:]]*-Werror=unused-command-line-argument/# &/' scripts/Makefile.clang || true
 
 source "./_setup_env.sh" 2>/dev/null || true
 
