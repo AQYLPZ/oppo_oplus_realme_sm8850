@@ -1,4 +1,4 @@
-name: 米系 6.12 GKI 内核构建 (6.12.69 / 6.12.81 / 6.12.97)
+name: 米系 6.12 GKI 内核构建 (6.12.69 / 81 / 92 / 97 / LTS)
 
 env:
   TZ: Asia/Shanghai
@@ -9,13 +9,15 @@ on:
   workflow_dispatch:
     inputs:
       kernel_target:
-        description: '内核源码版本（6.12.81/97 为纯净 AOSP 官方源，6.12.69-cctv18 保留 cctv18 内置补丁与预置缓存）'
+        description: '内核源码版本（81/92/97 为 AOSP 季度冻结分支，lts 为滚动最新 6.12.123+，69-cctv18 保留预置补丁）'
         required: true
         type: choice
-        default: '6.12.81-aosp'
+        default: '6.12.97-aosp'
         options:
-          - '6.12.81-aosp'
           - '6.12.97-aosp'
+          - '6.12.92-aosp'
+          - '6.12.81-aosp'
+          - '6.12-lts-aosp'
           - '6.12.69-cctv18'
       ksu_type:
         description: 'KernelSU 分支（kowsu 最适配 MidoriSU，none 为无内置 KSU 供 LKM 模式使用）'
@@ -109,7 +111,7 @@ jobs:
     outputs:
       ksuver: ${{ steps.ksu_version.outputs.ksuver }}
       ak3name: ${{ steps.create_zip.outputs.ak3name }}
-      full_version: ${{ steps.meta.outputs.full_version }}
+      full_version: ${{ steps.create_zip.outputs.full_version }}
       source_desc: ${{ steps.meta.outputs.source_desc }}
     permissions:
       actions: write
@@ -141,13 +143,29 @@ jobs:
               SOURCE_DESC="AOSP official android16-6.12-2026-06 (6.12.81)"
               CCACHE_BASE_KEY="ccache-mi-6.12.81-aosp"
               ;;
+            6.12.92-aosp)
+              SUB_VERSION="92_gki"
+              DEFAULT_SUFFIX="android16-6-g84b18ee52e3b-4k"
+              SOURCE_KIND="aosp"
+              SOURCE_BRANCH="android16-6.12-2026-09"
+              SOURCE_DESC="AOSP official android16-6.12-2026-09 (6.12.92)"
+              CCACHE_BASE_KEY="ccache-mi-6.12.92-aosp"
+              ;;
             6.12.97-aosp)
               SUB_VERSION="97_gki"
-              DEFAULT_SUFFIX="android16-6-g49110f82e422-4k"
+              DEFAULT_SUFFIX="android16-6-g2826177254b7-4k"
               SOURCE_KIND="aosp"
               SOURCE_BRANCH="android16-6.12-2026-12"
               SOURCE_DESC="AOSP official android16-6.12-2026-12 (6.12.97)"
               CCACHE_BASE_KEY="ccache-mi-6.12.97-aosp"
+              ;;
+            6.12-lts-aosp)
+              SUB_VERSION="lts_gki"
+              DEFAULT_SUFFIX="android16-6-gc3107f4a076a-4k"
+              SOURCE_KIND="aosp"
+              SOURCE_BRANCH="android16-6.12-lts"
+              SOURCE_DESC="AOSP official android16-6.12-lts (rolling 6.12.123+)"
+              CCACHE_BASE_KEY="ccache-mi-6.12-lts-aosp"
               ;;
             *)
               echo "::error::未知的 kernel_target: $TARGET"
@@ -247,6 +265,13 @@ jobs:
           wait
           echo "源码与工具链初始化完成"
 
+          if [[ -f common/Makefile ]]; then
+            ACTUAL_SUB="$(awk -F= '/^SUBLEVEL[[:space:]]*=/{gsub(/[[:space:]]/,"",$2); print $2; exit}' common/Makefile)"
+            if [[ -n "$ACTUAL_SUB" ]]; then
+              echo "检测到源码实际内核版本: ${KERNEL_VERSION}.${ACTUAL_SUB}"
+              echo "FULL_VERSION=${KERNEL_VERSION}.${ACTUAL_SUB}_gki-${FINAL_SUFFIX}" >> "$GITHUB_ENV"
+            fi
+          fi
           if [[ -f common/scripts/setlocalversion ]]; then
             sed -i 's/ -dirty//g' common/scripts/setlocalversion
             sed -i '$i res=$(echo "$res" | sed '\''s/-dirty//g'\'')' common/scripts/setlocalversion
@@ -689,6 +714,7 @@ jobs:
           AK3_NAME="AnyKernel3_Mi_${KSU_TYPENAME}_${KSUVER}_${FULL_VERSION}.zip"
           zip -r "../${AK3_NAME}" ./*
           echo "ak3name=${AK3_NAME}" >> "$GITHUB_OUTPUT"
+          echo "full_version=${FULL_VERSION}" >> "$GITHUB_OUTPUT"
 
           TIME_NOW="$(TZ='Asia/Shanghai' date +'%Y-%m-%d %H:%M:%S')"
           cat > ./ak3.log <<EOF

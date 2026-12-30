@@ -18,7 +18,7 @@ WORK_ROOT="${WORK_ROOT:-$HOME/mi-kernel-work}"
 OUT_DIR="${OUT_DIR:-$REPO_ROOT/out}"
 
 # 默认配置（面向米系 SM8850 + MidoriSU + TaskPlacer-Mi）
-KERNEL_TARGET="6.12.81-aosp"
+KERNEL_TARGET="6.12.97-aosp"
 KSU_TYPE="kowsu"
 SUSFS_ENABLE="n"
 KPM_ENABLE="n"
@@ -41,7 +41,7 @@ usage() {
 用法: bash local/build_mi_6.12_gki.sh [选项]
 
 常用选项:
-  --target <ver>      内核版本: 6.12.81-aosp (默认) | 6.12.97-aosp | 6.12.69-cctv18
+  --target <ver>      内核版本: 6.12.97-aosp (默认) | 6.12.92-aosp | 6.12.81-aosp | 6.12-lts-aosp | 6.12.69-cctv18
   --ksu <type>        KSU 分支: kowsu (默认) | xxksu | bakasu | ksunext | ksu | none
   --susfs <y|n>       是否开启 SUSFS (默认 n)
   --kpm <y|n>         是否开启 KPatch-Next KPM (默认 n)
@@ -86,7 +86,7 @@ done
 
 if [[ "$NON_INTERACTIVE" -eq 0 ]]; then
   echo "===== 米系 6.12 GKI 内核本地快速编译脚本 (WSL2 / Linux) ====="
-  read -r -p "内核版本 [6.12.81-aosp / 6.12.97-aosp / 6.12.69-cctv18] (默认: ${KERNEL_TARGET}): " v
+  read -r -p "内核版本 [6.12.97-aosp / 6.12.92-aosp / 6.12.81-aosp / 6.12-lts-aosp / 6.12.69-cctv18] (默认: ${KERNEL_TARGET}): " v
   KERNEL_TARGET="${v:-$KERNEL_TARGET}"
   read -r -p "KSU 分支 [kowsu / xxksu / bakasu / ksunext / ksu / none] (默认: ${KSU_TYPE}): " v
   KSU_TYPE="${v:-$KSU_TYPE}"
@@ -130,14 +130,26 @@ case "$KERNEL_TARGET" in
     SOURCE_KIND="aosp"
     SOURCE_BRANCH="android16-6.12-2026-06"
     ;;
+  6.12.92-aosp)
+    SUB_VERSION="92_gki"
+    DEFAULT_SUFFIX="android16-6-g84b18ee52e3b-4k"
+    SOURCE_KIND="aosp"
+    SOURCE_BRANCH="android16-6.12-2026-09"
+    ;;
   6.12.97-aosp)
     SUB_VERSION="97_gki"
-    DEFAULT_SUFFIX="android16-6-g49110f82e422-4k"
+    DEFAULT_SUFFIX="android16-6-g2826177254b7-4k"
     SOURCE_KIND="aosp"
     SOURCE_BRANCH="android16-6.12-2026-12"
     ;;
+  6.12-lts-aosp)
+    SUB_VERSION="lts_gki"
+    DEFAULT_SUFFIX="android16-6-gc3107f4a076a-4k"
+    SOURCE_KIND="aosp"
+    SOURCE_BRANCH="android16-6.12-lts"
+    ;;
   *)
-    echo "错误: 不支持的 --target '$KERNEL_TARGET' (可选: 6.12.81-aosp, 6.12.97-aosp, 6.12.69-cctv18)"
+    echo "错误: 不支持的 --target '$KERNEL_TARGET' (可选: 6.12.97-aosp, 6.12.92-aosp, 6.12.81-aosp, 6.12-lts-aosp, 6.12.69-cctv18)"
     exit 1
     ;;
 esac
@@ -271,6 +283,14 @@ if [[ "$SOURCE_KIND" == "cctv18" ]]; then
 else
   mkdir -p "$BUILD_DIR/common"
   tar -xzf "$SRC_ARCHIVE" -C "$BUILD_DIR/common"
+fi
+
+if [[ -f common/Makefile ]]; then
+  ACTUAL_SUB="$(awk -F= '/^SUBLEVEL[[:space:]]*=/{gsub(/[[:space:]]/,"",$2); print $2; exit}' common/Makefile)"
+  if [[ -n "$ACTUAL_SUB" ]]; then
+    FULL_VERSION="${KERNEL_VERSION}.${ACTUAL_SUB}_gki-${FINAL_SUFFIX}"
+    echo ">>> 检测到源码实际内核版本: ${KERNEL_VERSION}.${ACTUAL_SUB} ($FULL_VERSION)"
+  fi
 fi
 
 if [[ -f common/scripts/setlocalversion ]]; then
