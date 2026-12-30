@@ -1,0 +1,779 @@
+name: 米系 6.12 GKI 内核构建 (6.12.69 / 6.12.81 / 6.12.97)
+
+env:
+  TZ: Asia/Shanghai
+  ANDROID_VERSION: 'android16'
+  KERNEL_VERSION: '6.12'
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_target:
+        description: '内核源码版本（6.12.81/97 为纯净 AOSP 官方源，6.12.69-cctv18 保留 cctv18 内置补丁与预置缓存）'
+        required: true
+        type: choice
+        default: '6.12.81-aosp'
+        options:
+          - '6.12.81-aosp'
+          - '6.12.97-aosp'
+          - '6.12.69-cctv18'
+      ksu_type:
+        description: 'KernelSU 分支（kowsu 最适配 MidoriSU，none 为无内置 KSU 供 LKM 模式使用）'
+        required: true
+        type: choice
+        default: 'kowsu'
+        options:
+          - 'kowsu'
+          - 'xxksu'
+          - 'bakasu'
+          - 'ksunext'
+          - 'ksu'
+          - 'none'
+      susfs_enable:
+        description: '是否开启 SUSFS（增强隐藏能力；可能轻微增加耗电，不需要可关闭）'
+        required: true
+        type: boolean
+        default: false
+      kpm_enable:
+        description: '是否开启 KPM（使用 KPatch-Next 独立实现，兼容各 KSU 分支）'
+        required: true
+        type: boolean
+        default: false
+      lz4_enable:
+        description: '是否应用 lz4 1.10.0 + zstd 1.5.7 补丁'
+        required: true
+        type: boolean
+        default: true
+      lz4kd_enable:
+        description: '是否应用 LZ4KD 补丁（已开 lz4+zstd 时一般无需开启）'
+        required: true
+        type: boolean
+        default: false
+      bbr_enable:
+        description: '拥塞控制配置（false 保持默认；true 编译 BBR 但默认仍为 cubic；default 设 BBR 为默认）'
+        required: true
+        type: choice
+        default: 'true'
+        options:
+          - 'false'
+          - 'true'
+          - 'default'
+      droidspaces_enable:
+        description: '是否启用 Droidspaces 容器支持（false 关闭 / standard 容器+NTSync / extend 扩展支持）'
+        required: true
+        type: choice
+        default: 'false'
+        options:
+          - 'false'
+          - 'standard'
+          - 'extend'
+      better_net:
+        description: '是否开启网络功能增强（ipset / IPv6 NAT + 隐藏 VINTF 检测告警）'
+        required: true
+        type: boolean
+        default: false
+      adios_enable:
+        description: '是否启用 ADIOS I/O 调度器（默认关闭以保留小米原厂 cpq）'
+        required: true
+        type: boolean
+        default: false
+      rekernel_enable:
+        description: '是否启用 Re-Kernel 支持（配合墓碑/冻结工具使用）'
+        required: true
+        type: boolean
+        default: false
+      baseband_guard:
+        description: '是否开启内核级基带保护（Baseband-guard）'
+        required: true
+        type: boolean
+        default: true
+      ccache_update:
+        description: '强制刷新仓库 ccache 缓存（大改配置或切换源码后按需开启）'
+        required: true
+        type: boolean
+        default: false
+      ccache_debug:
+        description: '是否上传 ccache / .config 调试日志'
+        required: true
+        type: boolean
+        default: false
+      kernel_suffix:
+        description: '自定义内核后缀（留空使用对应版本默认后缀，开头勿加连字符或空格）'
+        required: false
+        type: string
+        default: ''
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    outputs:
+      ksuver: ${{ steps.ksu_version.outputs.ksuver }}
+      ak3name: ${{ steps.create_zip.outputs.ak3name }}
+      full_version: ${{ steps.meta.outputs.full_version }}
+      source_desc: ${{ steps.meta.outputs.source_desc }}
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: 检出当前仓库（复用本地补丁与工具）
+        uses: actions/checkout@v4
+        with:
+          path: repo
+
+      - name: 解析目标版本与元数据
+        id: meta
+        run: |
+          TARGET="${{ github.event.inputs.kernel_target }}"
+          case "$TARGET" in
+            6.12.69-cctv18)
+              SUB_VERSION="69_gki"
+              DEFAULT_SUFFIX="android16-6-ga8f88ad96df3-ab13929693-4k"
+              SOURCE_KIND="cctv18"
+              SOURCE_BRANCH="android16-6.12-2026-03"
+              SOURCE_DESC="cctv18/android_gki_kernel_common (android16-6.12-2026-03)"
+              CCACHE_BASE_KEY="ccache-mi-6.12.69-cctv18"
+              ;;
+            6.12.81-aosp)
+              SUB_VERSION="81_gki"
+              DEFAULT_SUFFIX="android16-6-g17a1cb22c3d4-ab16372235-4k"
+              SOURCE_KIND="aosp"
+              SOURCE_BRANCH="android16-6.12-2026-06"
+              SOURCE_DESC="AOSP official android16-6.12-2026-06 (6.12.81)"
+              CCACHE_BASE_KEY="ccache-mi-6.12.81-aosp"
+              ;;
+            6.12.97-aosp)
+              SUB_VERSION="97_gki"
+              DEFAULT_SUFFIX="android16-6-g49110f82e422-4k"
+              SOURCE_KIND="aosp"
+              SOURCE_BRANCH="android16-6.12-2026-12"
+              SOURCE_DESC="AOSP official android16-6.12-2026-12 (6.12.97)"
+              CCACHE_BASE_KEY="ccache-mi-6.12.97-aosp"
+              ;;
+            *)
+              echo "::error::未知的 kernel_target: $TARGET"
+              exit 1
+              ;;
+          esac
+
+          USER_SUFFIX="${{ github.event.inputs.kernel_suffix }}"
+          FINAL_SUFFIX="${USER_SUFFIX:-$DEFAULT_SUFFIX}"
+          FINAL_SUFFIX="${FINAL_SUFFIX#-}"
+          FULL_VERSION="${KERNEL_VERSION}.${SUB_VERSION}-${FINAL_SUFFIX}"
+
+          {
+            echo "SUB_VERSION=$SUB_VERSION"
+            echo "FINAL_SUFFIX=$FINAL_SUFFIX"
+            echo "FULL_VERSION=$FULL_VERSION"
+            echo "SOURCE_KIND=$SOURCE_KIND"
+            echo "SOURCE_BRANCH=$SOURCE_BRANCH"
+            echo "SOURCE_DESC=$SOURCE_DESC"
+            echo "CCACHE_BASE_KEY=$CCACHE_BASE_KEY"
+          } >> "$GITHUB_ENV"
+
+          {
+            echo "full_version=$FULL_VERSION"
+            echo "source_desc=$SOURCE_DESC"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "目标版本: $TARGET -> $FULL_VERSION ($SOURCE_DESC)"
+
+      - name: 安装依赖并并行拉取源码与工具链
+        run: |
+          WORKDIR="$(pwd)"
+          rm -rf kernel_workspace
+          mkdir -p kernel_workspace
+          cd kernel_workspace
+
+          (
+            sudo apt-mark hold firefox libc-bin || true
+            sudo apt purge -y man-db || true
+            sudo rm -rf /var/lib/man-db/auto-update
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends \
+              binutils python-is-python3 libssl-dev libelf-dev libdw-dev aria2 zstd
+          ) &
+
+          (
+            sudo cp -f "$WORKDIR/repo/lib/ccache-x86-64" /usr/bin/ccache
+            sudo chmod +x /usr/bin/ccache
+          ) &
+
+          (
+            echo "正在拉取内核源码: $SOURCE_DESC ..."
+            if [[ "$SOURCE_KIND" == "cctv18" ]]; then
+              aria2c -s16 -x16 -k1M \
+                "https://github.com/cctv18/android_gki_kernel_common/archive/refs/heads/${SOURCE_BRANCH}.zip" \
+                -o common.zip
+              unzip -q common.zip
+              mv "android_gki_kernel_common-${SOURCE_BRANCH}" common
+              rm -f common.zip
+            else
+              mkdir -p common
+              curl -sSfL --retry 5 --retry-delay 5 \
+                "https://android.googlesource.com/kernel/common/+archive/refs/heads/${SOURCE_BRANCH}.tar.gz" \
+                | tar -xz -C common
+            fi
+          ) &
+
+          (
+            echo "正在拉取 LLVM/Clang 19 (r536225)..."
+            mkdir -p clang19
+            aria2c -s16 -x16 -k1M \
+              "https://github.com/cctv18/oneplus_sm8650_toolchain/releases/download/LLVM-Clang19-r536225/clang-r536225.zip" \
+              -o clang.zip
+            unzip -q clang.zip -d clang19
+            rm -f clang.zip
+          ) &
+
+          (
+            echo "正在拉取 Rust 1.82.0..."
+            mkdir -p rust
+            aria2c -s16 -x16 -k1M \
+              "https://github.com/cctv18/oneplus_sm8650_toolchain/releases/download/LLVM-Clang19-r536225/rust.zip" \
+              -o rust.zip
+            unzip -q rust.zip -d rust
+            rm -f rust.zip
+          ) &
+
+          (
+            echo "正在拉取 AOSP build-tools..."
+            aria2c -s16 -x16 -k1M \
+              "https://github.com/cctv18/oneplus_sm8650_toolchain/releases/download/LLVM-Clang19-r536225/build-tools.zip" \
+              -o build-tools.zip
+            unzip -q build-tools.zip
+            rm -f build-tools.zip
+          ) &
+
+          wait
+          echo "源码与工具链初始化完成"
+
+          if [[ -f common/scripts/setlocalversion ]]; then
+            sed -i 's/ -dirty//g' common/scripts/setlocalversion
+            sed -i '$i res=$(echo "$res" | sed '\''s/-dirty//g'\'')' common/scripts/setlocalversion
+          fi
+
+      - name: 配置 ccache 缓存键
+        run: |
+          echo "CCACHE_DIR=$HOME/.ccache_mi_${{ env.KERNEL_VERSION }}.${{ env.SUB_VERSION }}" >> "$GITHUB_ENV"
+          echo "CCACHE_MAXSIZE=3G" >> "$GITHUB_ENV"
+          if [[ "${{ github.event.inputs.droidspaces_enable }}" != "false" ]]; then
+            CCACHE_REAL_KEY="${{ env.CCACHE_BASE_KEY }}-Droidspaces"
+          else
+            CCACHE_REAL_KEY="${{ env.CCACHE_BASE_KEY }}-none"
+          fi
+          echo "CCACHE_REAL_KEY=$CCACHE_REAL_KEY" >> "$GITHUB_ENV"
+          df -h
+
+      - name: 载入仓库 ccache 缓存
+        uses: actions/cache@v5
+        id: ccache-restore
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ env.CCACHE_REAL_KEY }}-${{ runner.os }}-${{ github.ref_name }}
+          restore-keys: |
+            ${{ env.CCACHE_REAL_KEY }}-${{ runner.os }}-
+            ${{ env.CCACHE_REAL_KEY }}-
+
+      - name: 6.12.69-cctv18 公共预置 ccache 兜底
+        if: env.SOURCE_KIND == 'cctv18'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ -d "${{ env.CCACHE_DIR }}" ] && [ "$(ls -A "${{ env.CCACHE_DIR }}" 2>/dev/null)" ]; then
+            echo "已命中仓库 ccache 缓存，跳过公共 ccache 拉取"
+            exit 0
+          fi
+          mkdir -p "${{ env.CCACHE_DIR }}"
+          if [[ "${{ github.event.inputs.droidspaces_enable }}" != "false" ]]; then
+            FILE_NAME="ccache-6.12.69_gki-Droidspaces.tar.zst"
+          else
+            FILE_NAME="ccache-6.12.69_gki.tar.zst"
+          fi
+          if gh release download -p "$FILE_NAME" -R cctv18/public_ccache; then
+            tar -I zstd -xf "$FILE_NAME" -C "${{ env.CCACHE_DIR }}"
+            rm -f "$FILE_NAME"
+            echo "公共 ccache 恢复完成"
+          else
+            echo "未找到对应公共 ccache，将执行全量编译"
+          fi
+
+      - name: 清除旧仓库 ccache（如勾选刷新）
+        if: inputs.ccache_update
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh cache delete "${{ env.CCACHE_REAL_KEY }}-${{ runner.os }}-${{ github.ref_name }}" -R "${{ github.repository }}" || true
+
+      - name: 初始化 ccache
+        run: |
+          export CCACHE_COMPILERCHECK="none"
+          export CCACHE_BASEDIR="${{ github.workspace }}"
+          export CCACHE_NOHASHDIR="true"
+          export CCACHE_NOHARDLINK="true"
+          export CCACHE_DIR="${{ env.CCACHE_DIR }}"
+          export CCACHE_MAXSIZE="${{ env.CCACHE_MAXSIZE }}"
+          mkdir -p "$CCACHE_DIR"
+          ccache -M "$CCACHE_MAXSIZE"
+          ccache -o compression=true
+          ccache -s
+
+      - name: 添加 KernelSU
+        id: ksu_version
+        run: |
+          WORKDIR="$(pwd)"
+          cd kernel_workspace
+          KSU_TYPE="${{ github.event.inputs.ksu_type }}"
+          KSU_VERSION="none"
+
+          case "$KSU_TYPE" in
+            kowsu)
+              echo "配置 KowSU (KOWX712/KernelSU master)..."
+              curl -LSs "https://raw.githubusercontent.com/KOWX712/KernelSU/master/kernel/setup.sh" | bash -s master
+              if [[ -d KernelSU ]]; then
+                KSU_VERSION=$(expr $(git -C KernelSU rev-list --count HEAD 2>/dev/null || echo 5000) + 30000)
+              fi
+              ;;
+            xxksu)
+              echo "配置 xxKSU (RexxSU/KernelSU rebase)..."
+              curl -LSs "https://raw.githubusercontent.com/RexxSU/KernelSU/rebase/kernel/setup.sh" | bash -s rebase
+              if [[ -d KernelSU ]]; then
+                KSU_VERSION=$(expr $(git -C KernelSU rev-list --count HEAD 2>/dev/null || echo 5000) + 30000)
+              fi
+              ;;
+            bakasu)
+              echo "配置 BakaSU (Baka-SU/BakaSU main)..."
+              curl -LSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/refs/heads/main/kernel/setup.sh" | bash -s main
+              echo 'CONFIG_KSU_FULL_NAME_FORMAT="%TAG_NAME%-%COMMIT_SHA%@mi-gki"' >> ./common/arch/arm64/configs/gki_defconfig
+              if [[ -d KernelSU ]]; then
+                KSU_VERSION=$(expr $(git -C KernelSU rev-list --count HEAD 2>/dev/null || echo 5000) + 30700)
+              fi
+              ;;
+            ksunext)
+              echo "配置 KernelSU Next (pershoot dev-susfs)..."
+              curl -LSs "https://raw.githubusercontent.com/pershoot/KernelSU-Next/refs/heads/dev-susfs/kernel/setup.sh" | bash -s dev-susfs
+              cd KernelSU-Next
+              rm -rf .git
+              KSU_VERSION=$(expr $(curl -sI "https://api.github.com/repos/pershoot/KernelSU-Next/commits?sha=dev&per_page=1" | grep -i "link:" | sed -n 's/.*page=\([0-9]*\)>; rel="last".*/\1/p') + 30000 2>/dev/null || echo 32000)
+              sed -i "s/KSU_VERSION_FALLBACK := 1/KSU_VERSION_FALLBACK := ${KSU_VERSION}/g" kernel/Kbuild || true
+              KSU_GIT_TAG=$(curl -sL "https://api.github.com/repos/KernelSU-Next/KernelSU-Next/tags" | grep -o '"name": *"[^"]*"' | head -n 1 | sed 's/"name": "//;s/"//')
+              [ -n "$KSU_GIT_TAG" ] && sed -i "s/KSU_VERSION_TAG_FALLBACK := v0.0.1/KSU_VERSION_TAG_FALLBACK := ${KSU_GIT_TAG}/g" kernel/Kbuild || true
+              cd ../common/drivers/kernelsu
+              patch -p2 -N -F 3 < "$WORKDIR/repo/other_patch/apk_sign.patch" || true
+              ;;
+            ksu)
+              echo "配置官方 KernelSU (tiann/KernelSU main)..."
+              curl -LSs "https://raw.githubusercontent.com/tiann/KernelSU/refs/heads/main/kernel/setup.sh" | bash -s main
+              cd KernelSU
+              KSU_VERSION=$(expr $(git rev-list --count HEAD 2>/dev/null || echo 5000) + 30000)
+              sed -i "s/DKSU_VERSION=16/DKSU_VERSION=${KSU_VERSION}/" kernel/Kbuild || true
+              ;;
+            none)
+              echo "无内置 KernelSU 模式，跳过 KSU 集成"
+              ;;
+          esac
+
+          echo "KSUVER=$KSU_VERSION" >> "$GITHUB_ENV"
+          echo "ksuver=$KSU_VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: 应用 SUSFS 补丁与配置
+        if: inputs.susfs_enable && inputs.ksu_type != 'none'
+        run: |
+          cd kernel_workspace
+          if [[ "$SOURCE_KIND" == "cctv18" ]]; then
+            git clone --depth=1 https://github.com/cctv18/susfs4oki.git susfs4ksu -b "oki-${ANDROID_VERSION}-${KERNEL_VERSION}"
+          else
+            SUSFS_REPO="https://gitlab.com/simonpunk/susfs4ksu"
+            git ls-remote "$SUSFS_REPO" >/dev/null 2>&1 || SUSFS_REPO="https://github.com/midori01/susfs4ksu"
+            git clone --depth=1 "$SUSFS_REPO" susfs4ksu -b "gki-${ANDROID_VERSION}-${KERNEL_VERSION}"
+          fi
+          cp ./susfs4ksu/kernel_patches/fs/* ./common/fs/
+          cp ./susfs4ksu/kernel_patches/include/linux/* ./common/include/linux/
+          if [[ -f "./susfs4ksu/kernel_patches/50_add_susfs_in_gki-${ANDROID_VERSION}-${KERNEL_VERSION}.patch" ]]; then
+            cp "./susfs4ksu/kernel_patches/50_add_susfs_in_gki-${ANDROID_VERSION}-${KERNEL_VERSION}.patch" ./common/
+            (cd ./common && patch -p1 --forward -F 3 < "50_add_susfs_in_gki-${ANDROID_VERSION}-${KERNEL_VERSION}.patch" || true)
+          fi
+
+          KSU_TYPE="${{ github.event.inputs.ksu_type }}"
+          if [[ "$KSU_TYPE" == "ksu" && -f ./susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch ]]; then
+            (cd ./KernelSU && patch -p1 --forward -F 3 < ../susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch || true)
+          elif [[ "$KSU_TYPE" == "kowsu" && -d ./KernelSU ]]; then
+            curl -sSfL "https://github.com/midori01/KernelSU/commit/kow.patch" -o kow_susfs.patch && \
+              (cd ./KernelSU && patch -p1 --forward -F 3 < ../kow_susfs.patch || true) || true
+          elif [[ "$KSU_TYPE" == "xxksu" && -d ./KernelSU ]]; then
+            curl -sSfL "https://github.com/midori01/KernelSU/commit/xx.patch" -o xx_susfs.patch && \
+              (cd ./KernelSU && patch -p1 --forward -F 3 < ../xx_susfs.patch || true) || true
+          fi
+
+          cat >> ./common/arch/arm64/configs/gki_defconfig <<'EOF'
+          CONFIG_KSU_SUSFS=y
+          CONFIG_KSU_SUSFS_HAS_MAGIC_MOUNT=y
+          CONFIG_KSU_SUSFS_SUS_PATH=y
+          CONFIG_KSU_SUSFS_SUS_MOUNT=y
+          CONFIG_KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT=y
+          CONFIG_KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT=y
+          CONFIG_KSU_SUSFS_SUS_KSTAT=y
+          CONFIG_KSU_SUSFS_TRY_UMOUNT=y
+          CONFIG_KSU_SUSFS_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT=y
+          CONFIG_KSU_SUSFS_SPOOF_UNAME=y
+          CONFIG_KSU_SUSFS_ENABLE_LOG=y
+          CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y
+          CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
+          CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
+          CONFIG_KSU_SUSFS_SUS_MAP=y
+          EOF
+
+      - name: 应用 LZ4 1.10.0 & ZSTD 1.5.7 补丁
+        if: inputs.lz4_enable
+        run: |
+          WORKDIR="$(pwd)"
+          cd kernel_workspace/common
+          patch -p1 --forward -F 3 < "$WORKDIR/repo/zram_patch/001-lz4.patch" || true
+          patch -p1 --forward -F 3 < "$WORKDIR/repo/zram_patch/002-zstd.patch" || true
+
+      - name: 应用 LZ4KD 补丁
+        if: inputs.lz4kd_enable
+        run: |
+          WORKDIR="$(pwd)"
+          cd kernel_workspace/common
+          patch -p1 --forward -F 3 < "$WORKDIR/repo/other_patch/lz4kd.patch" || true
+
+      - name: 应用可选功能与 defconfig 配置
+        run: |
+          WORKDIR="$(pwd)"
+          DEFCONFIG="$WORKDIR/kernel_workspace/common/arch/arm64/configs/gki_defconfig"
+          cd kernel_workspace/common
+
+          if [[ "${{ github.event.inputs.ksu_type }}" != "none" ]]; then
+            echo "CONFIG_KSU=y" >> "$DEFCONFIG"
+          else
+            echo "CONFIG_KSU=n" >> "$DEFCONFIG"
+          fi
+          if [[ "${{ github.event.inputs.susfs_enable }}" == "false" ]]; then
+            echo "CONFIG_KSU_SUSFS=n" >> "$DEFCONFIG"
+          fi
+
+          # Mountify / 编译优化 / Rust 6.12
+          cat >> "$DEFCONFIG" <<'EOF'
+          CONFIG_TMPFS_XATTR=y
+          CONFIG_TMPFS_POSIX_ACL=y
+          CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE=y
+          CONFIG_HEADERS_INSTALL=n
+          CONFIG_RUST=y
+          CONFIG_ANDROID_BINDER_IPC_RUST=m
+          EOF
+          sed -i 's/check_defconfig//' ./build.config.gki || true
+
+          if [[ "${{ github.event.inputs.lz4kd_enable }}" == "true" ]]; then
+            printf '%s\n' \
+              'CONFIG_ZSMALLOC=y' \
+              'CONFIG_CRYPTO_LZ4HC=y' \
+              'CONFIG_CRYPTO_LZ4K=y' \
+              'CONFIG_CRYPTO_LZ4KD=y' \
+              'CONFIG_CRYPTO_842=y' \
+              'CONFIG_ZRAM_BACKEND_LZ4HC=y' \
+              'CONFIG_ZRAM_BACKEND_LZ4K=y' \
+              'CONFIG_ZRAM_BACKEND_LZ4KD=y' \
+              'CONFIG_ZRAM_BACKEND_842=y' >> "$DEFCONFIG"
+          fi
+
+          if [[ "${{ github.event.inputs.better_net }}" == "true" ]]; then
+            printf '%s\n' \
+              'CONFIG_NETFILTER_XT_MATCH_ADDRTYPE=y' \
+              'CONFIG_NETFILTER_XT_SET=y' \
+              'CONFIG_IP_SET=y' \
+              'CONFIG_IP_SET_MAX=65534' \
+              'CONFIG_IP_SET_BITMAP_IP=y' \
+              'CONFIG_IP_SET_BITMAP_IPMAC=y' \
+              'CONFIG_IP_SET_BITMAP_PORT=y' \
+              'CONFIG_IP_SET_HASH_IP=y' \
+              'CONFIG_IP_SET_HASH_IPMARK=y' \
+              'CONFIG_IP_SET_HASH_IPPORT=y' \
+              'CONFIG_IP_SET_HASH_IPPORTIP=y' \
+              'CONFIG_IP_SET_HASH_IPPORTNET=y' \
+              'CONFIG_IP_SET_HASH_IPMAC=y' \
+              'CONFIG_IP_SET_HASH_MAC=y' \
+              'CONFIG_IP_SET_HASH_NETPORTNET=y' \
+              'CONFIG_IP_SET_HASH_NET=y' \
+              'CONFIG_IP_SET_HASH_NETNET=y' \
+              'CONFIG_IP_SET_HASH_NETPORT=y' \
+              'CONFIG_IP_SET_HASH_NETIFACE=y' \
+              'CONFIG_IP_SET_LIST_SET=y' \
+              'CONFIG_IP6_NF_NAT=y' \
+              'CONFIG_IP6_NF_TARGET_MASQUERADE=y' >> "$DEFCONFIG"
+            patch -p1 --forward -F 3 < "$WORKDIR/repo/other_patch/config.patch" || true
+          fi
+
+          if [[ "${{ github.event.inputs.bbr_enable }}" != "false" ]]; then
+            printf '%s\n' \
+              'CONFIG_TCP_CONG_ADVANCED=y' \
+              'CONFIG_TCP_CONG_BBR=y' \
+              'CONFIG_TCP_CONG_CUBIC=y' \
+              'CONFIG_TCP_CONG_VEGAS=y' \
+              'CONFIG_TCP_CONG_NV=y' \
+              'CONFIG_TCP_CONG_WESTWOOD=y' \
+              'CONFIG_TCP_CONG_HTCP=y' >> "$DEFCONFIG"
+            if grep -q "TCP_CONG_BRUTAL" net/ipv4/Kconfig 2>/dev/null; then
+              echo "CONFIG_TCP_CONG_BRUTAL=y" >> "$DEFCONFIG"
+            fi
+            if [[ "${{ github.event.inputs.bbr_enable }}" == "default" ]]; then
+              echo 'CONFIG_DEFAULT_TCP_CONG="bbr"' >> "$DEFCONFIG"
+            else
+              echo 'CONFIG_DEFAULT_TCP_CONG="cubic"' >> "$DEFCONFIG"
+            fi
+          fi
+
+          if [[ "${{ github.event.inputs.droidspaces_enable }}" != "false" ]]; then
+            patch -p1 --forward -F 3 < "$WORKDIR/repo/droidspaces_patch/fix_sysvipc_kabi_a16-6.12.patch" || true
+            patch -p1 --forward -F 3 < "$WORKDIR/repo/droidspaces_patch/ntsync_compat_android16-6.12.patch" || true
+            printf '%s\n' \
+              'CONFIG_PID_NS=y' \
+              'CONFIG_IPC_NS=y' \
+              'CONFIG_USER_NS=y' \
+              'CONFIG_SYSVIPC=y' \
+              'CONFIG_DEVTMPFS=y' \
+              'CONFIG_NAMESPACES=y' \
+              'CONFIG_POSIX_MQUEUE=y' \
+              'CONFIG_NETFILTER_XT_MATCH_ADDRTYPE=y' \
+              'CONFIG_NETFILTER_XT_TARGET_LOG=y' \
+              'CONFIG_NETFILTER_XT_MATCH_RECENT=y' \
+              'CONFIG_NTSYNC=y' >> "$DEFCONFIG"
+            if [[ "${{ github.event.inputs.droidspaces_enable }}" == "extend" ]]; then
+              echo "CONFIG_BT_HCIVHCI=y" >> "$DEFCONFIG"
+              echo "CONFIG_STATIC_USERMODEHELPER=n" >> "$DEFCONFIG"
+            fi
+          fi
+
+          if [[ "${{ github.event.inputs.adios_enable }}" == "true" ]]; then
+            if [[ ! -f block/adios.c ]]; then
+              patch -p1 --forward -F 3 < "$WORKDIR/repo/other_patch/adios-6.12.patch" || true
+            fi
+            echo "CONFIG_MQ_IOSCHED_ADIOS=y" >> "$DEFCONFIG"
+            echo "CONFIG_MQ_IOSCHED_DEFAULT_ADIOS=y" >> "$DEFCONFIG"
+          fi
+
+          if [[ "${{ github.event.inputs.rekernel_enable }}" == "true" ]]; then
+            if [[ ! -d drivers/rekernel ]]; then
+              git clone --depth=1 https://github.com/Sakion-Team/Re-Kernel.git "$WORKDIR/kernel_workspace/ReKernel"
+              cp -r "$WORKDIR/kernel_workspace/ReKernel/LKM-Source" drivers/rekernel
+              sed -i 's/obj-m := rekernel.o/obj-$(CONFIG_REKERNEL) += rekernel.o/' drivers/rekernel/Makefile
+              grep -q "rekernel" drivers/Makefile || echo 'obj-$(CONFIG_REKERNEL) += rekernel/' >> drivers/Makefile
+              grep -q "drivers/rekernel/Kconfig" drivers/Kconfig || sed -i '/endmenu/i source "drivers/rekernel/Kconfig"' drivers/Kconfig
+            fi
+            echo "CONFIG_REKERNEL=y" >> "$DEFCONFIG"
+            echo "CONFIG_REKERNEL_NETWORK=y" >> "$DEFCONFIG"
+          fi
+
+          if [[ "${{ github.event.inputs.baseband_guard }}" == "true" ]]; then
+            echo "CONFIG_BBG=y" >> "$DEFCONFIG"
+            curl -sSL https://github.com/cctv18/Baseband-guard/raw/master/setup.sh | bash
+            sed -i '/^config LSM$/,/^help$/{ /^[[:space:]]*default/ { /baseband_guard/! s/selinux/selinux,baseband_guard/ } }' security/Kconfig
+          fi
+
+          # 版本后缀（已修复上游大小写拼写错误）
+          sed -i "\$s|echo \"\\\$res\"|echo \"-${FINAL_SUFFIX}\"|" ./scripts/setlocalversion
+          sed -i "s/^CONFIG_LOCALVERSION=.*/CONFIG_LOCALVERSION=\"-${FINAL_SUFFIX}\"/" "$DEFCONFIG"
+          sed -i 's/${scm_version}//' ./scripts/setlocalversion
+          echo "CONFIG_LOCALVERSION_AUTO=n" >> "$DEFCONFIG"
+
+      - name: 构建内核 Image
+        run: |
+          WORKDIR="$(pwd)"
+          export PATH="/usr/lib/ccache:$WORKDIR/kernel_workspace/clang19/bin:$WORKDIR/kernel_workspace/build-tools/bin:$WORKDIR/kernel_workspace/rust/bin:$PATH"
+          export CCACHE_LOGFILE="$WORKDIR/kernel_workspace/ccache.log"
+          export CCACHE_COMPILERCHECK="none"
+          export CCACHE_BASEDIR="$WORKDIR"
+          export CCACHE_NOHASHDIR="true"
+          export CCACHE_NOHARDLINK="true"
+          export CCACHE_DIR="${{ env.CCACHE_DIR }}"
+          export CCACHE_MAXSIZE="${{ env.CCACHE_MAXSIZE }}"
+          export CCACHE_IS_KERNEL_COMPILING="true"
+          grep -q "file_stat_matches" "$CCACHE_DIR/ccache.conf" 2>/dev/null || \
+            echo "sloppiness = file_stat_matches,include_file_ctime,include_file_mtime,pch_defines,file_macro,time_macros" >> "$CCACHE_DIR/ccache.conf"
+
+          cd kernel_workspace/common
+          cp -f "$WORKDIR/repo/lib/libfakestat.so" "$WORKDIR/repo/lib/libfaketimeMT.so" .
+          chmod 755 ./libfakestat.so ./libfaketimeMT.so
+          export FAKESTAT="2025-05-25 12:00:00"
+          export FAKETIME="@2025-05-25 13:00:00"
+          SO_DIR="$(pwd)"
+          export PRELOAD_LIBS="$SO_DIR/libfakestat.so $SO_DIR/libfaketimeMT.so"
+          export REAL_CLANG_PATH="$WORKDIR/kernel_workspace/clang19/bin/clang"
+
+          cat > cc-wrapper <<EOF
+          #!/bin/bash
+          export LD_PRELOAD="$PRELOAD_LIBS"
+          export FAKESTAT="$FAKESTAT"
+          export FAKETIME="$FAKETIME"
+          exec ccache "$REAL_CLANG_PATH" "\$@"
+          EOF
+          cat > ld-wrapper <<EOF
+          #!/bin/bash
+          export LD_PRELOAD="$PRELOAD_LIBS"
+          export FAKESTAT="$FAKESTAT"
+          export FAKETIME="$FAKETIME"
+          exec ld.lld "\$@"
+          EOF
+          chmod +x cc-wrapper ld-wrapper
+
+          COMMON_REAL_PATH="$(pwd -P)"
+          ROOT_REAL_PATH="$(dirname "$COMMON_REAL_PATH")"
+          KCFLAGS="-fdebug-prefix-map=$ROOT_REAL_PATH=. -fmacro-prefix-map=$ROOT_REAL_PATH=. -ffile-prefix-map=$ROOT_REAL_PATH=."
+          KCFLAGS+=" -no-canonical-prefixes -O2 -pipe -Wno-error -fno-stack-protector -D__ANDROID_COMMON_KERNEL__"
+          export KCFLAGS
+          export RUSTC="rustc" BINDGEN="bindgen" CC="clang" HOSTCC="clang"
+          export LIBCLANG_PATH="$WORKDIR/kernel_workspace/clang19/lib"
+          export LLVM=1 LLVM_IAS=1 ARCH=arm64 SUBARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-
+          export LD=ld.lld HOSTLD=ld.lld AR=llvm-ar NM=llvm-nm AS=clang READELF=llvm-readelf
+          export OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump OBJSIZE=llvm-size STRIP=llvm-strip
+
+          source "./_setup_env.sh" 2>/dev/null || true
+
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL &
+          make -j"$(nproc --all)" LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+            CC="clang" LD="ld.lld" OBJCOPY="llvm-objcopy" O=out gki_defconfig
+          make -j"$(nproc --all)" LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+            CC="$(pwd)/cc-wrapper" LD="$(pwd)/ld-wrapper" OBJCOPY="llvm-objcopy" O=out Image
+
+          if [[ "${{ github.event.inputs.ccache_debug }}" == "true" ]]; then
+            cp ./out/vmlinux.symvers ../vmlinux.symvers || true
+            cp ./out/.config ../config || true
+            (cd .. && zip -r9 debug.zip ccache.log config vmlinux.symvers || true)
+          fi
+          ccache -s
+          df -h
+
+      - name: 保存 ccache 缓存
+        if: inputs.ccache_update || steps.ccache-restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ env.CCACHE_REAL_KEY }}-${{ runner.os }}-${{ github.ref_name }}
+
+      - name: 应用 KPatch-Next (KPM)
+        if: inputs.kpm_enable
+        run: |
+          cd kernel_workspace/common/out/arch/arm64/boot
+          wget https://github.com/KernelSU-Next/KPatch-Next/releases/latest/download/kptools-linux
+          wget https://github.com/KernelSU-Next/KPatch-Next/releases/latest/download/kpimg-linux
+          chmod +x ./kptools-linux
+          ./kptools-linux -p -i ./Image -k ./kpimg-linux -o ./oImage
+          mv -f oImage Image
+
+      - name: 打包 AnyKernel3 ZIP
+        id: create_zip
+        run: |
+          WORKDIR="$(pwd)"
+          cd kernel_workspace
+          git clone https://github.com/cctv18/AnyKernel3 --depth=1
+          rm -rf ./AnyKernel3/.git
+          cp ./common/out/arch/arm64/boot/Image ./AnyKernel3/Image
+          test -f ./AnyKernel3/Image
+
+          case "${{ github.event.inputs.ksu_type }}" in
+            kowsu)   KSU_TYPENAME="KowSU" ;;
+            xxksu)   KSU_TYPENAME="xxKSU" ;;
+            bakasu)  KSU_TYPENAME="BakaSU" ;;
+            ksunext) KSU_TYPENAME="KSUNext" ;;
+            ksu)     KSU_TYPENAME="KSU" ;;
+            *)       KSU_TYPENAME="NoKSU" ;;
+          esac
+
+          cd AnyKernel3
+          if [[ "${{ github.event.inputs.lz4kd_enable }}" == "true" ]]; then
+            cp -f "$WORKDIR/repo/zram.zip" ./zram.zip
+          fi
+          if [[ "${{ github.event.inputs.kpm_enable }}" == "true" ]]; then
+            wget https://github.com/cctv18/KPatch-Next/releases/latest/download/kpn.zip
+          fi
+
+          AK3_NAME="AnyKernel3_Mi_${KSU_TYPENAME}_${KSUVER}_${FULL_VERSION}.zip"
+          zip -r "../${AK3_NAME}" ./*
+          echo "ak3name=${AK3_NAME}" >> "$GITHUB_OUTPUT"
+
+          TIME_NOW="$(TZ='Asia/Shanghai' date +'%Y-%m-%d %H:%M:%S')"
+          cat > ./ak3.log <<EOF
+          Author: $GITHUB_ACTOR
+          Repo: $GITHUB_REPOSITORY
+          Time: $TIME_NOW
+          Target: ${{ github.event.inputs.kernel_target }} ($SOURCE_DESC)
+          Kernel Ver: $FULL_VERSION
+          KSU: ${KSU_TYPENAME} (${KSUVER})
+          SUSFS: ${{ github.event.inputs.susfs_enable }}
+          KPM: ${{ github.event.inputs.kpm_enable }}
+          LZ4+ZSTD: ${{ github.event.inputs.lz4_enable }}
+          LZ4KD: ${{ github.event.inputs.lz4kd_enable }}
+          BetterNet: ${{ github.event.inputs.better_net }}
+          BBR: ${{ github.event.inputs.bbr_enable }}
+          Droidspaces: ${{ github.event.inputs.droidspaces_enable }}
+          ADIOS: ${{ github.event.inputs.adios_enable }}
+          Re-Kernel: ${{ github.event.inputs.rekernel_enable }}
+          BBG: ${{ github.event.inputs.baseband_guard }}
+          EOF
+          zip -z "../${AK3_NAME}" < ./ak3.log
+
+      - name: 上传 ccache 调试日志
+        if: always() && inputs.ccache_debug
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ github.workspace }}/kernel_workspace/debug.zip
+          archive: false
+
+      - name: 上传 AnyKernel3 工件
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ github.workspace }}/kernel_workspace/AnyKernel3_Mi_*.zip
+          archive: false
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: 下载 AnyKernel3 工件
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.build.outputs.ak3name }}
+          path: ./release_zips
+          skip-decompress: true
+
+      - name: 创建 GitHub Release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TIME="$(TZ='Asia/Shanghai' date +'%y%m%d%H%M%S')"
+          TIME_FORM="$(TZ='Asia/Shanghai' date +'%Y-%m-%d %H:%M:%S')"
+          FULL_VERSION="${{ needs.build.outputs.full_version }}"
+          SOURCE_DESC="${{ needs.build.outputs.source_desc }}"
+          KSUVER="${{ needs.build.outputs.ksuver }}"
+
+          case "${{ github.event.inputs.ksu_type }}" in
+            kowsu)   KSU_LABEL="KowSU (适配 MidoriSU)" ;;
+            xxksu)   KSU_LABEL="xxKSU (RexxSU)" ;;
+            bakasu)  KSU_LABEL="BakaSU" ;;
+            ksunext) KSU_LABEL="KernelSU Next" ;;
+            ksu)     KSU_LABEL="官方 KernelSU" ;;
+            *)       KSU_LABEL="无内置 KSU (LKM 模式)" ;;
+          esac
+
+          cat > release_notes.md <<EOF
+          ### 📱 米系 6.12 GKI 内核构建信息
+          - **内核版本**：\`${FULL_VERSION}\`
+          - **源码基线**：\`${SOURCE_DESC}\`
+          - **编译时间**：\`${TIME_FORM}\`
+          - **KSU 分支**：${KSU_LABEL}（\`${KSUVER}\`）
+          - **SUSFS**：\`${{ github.event.inputs.susfs_enable }}\` | **KPM**：\`${{ github.event.inputs.kpm_enable }}\` | **BBG**：\`${{ github.event.inputs.baseband_guard }}\`
+          - **ZRAM 补丁**：LZ4+ZSTD=\`${{ github.event.inputs.lz4_enable }}\` / LZ4KD=\`${{ github.event.inputs.lz4kd_enable }}\`
+          - **网络与调度**：BBR=\`${{ github.event.inputs.bbr_enable }}\` / BetterNet=\`${{ github.event.inputs.better_net }}\` / ADIOS=\`${{ github.event.inputs.adios_enable }}\` / Re-Kernel=\`${{ github.event.inputs.rekernel_enable }}\` / Droidspaces=\`${{ github.event.inputs.droidspaces_enable }}\`
+
+          ### 📋 刷入说明
+          1. 使用 **MidoriSU**（内置刷写 AnyKernel3）或 **HorizonKernelFlasher** 刷入；若已是 GKI 内置模式，**切勿**再用管理器的 LKM 直接安装覆盖。
+          2. 刷入前请先备份原厂 \`boot\` 分区。
+          EOF
+
+          gh release create "Mi-6.12-GKI-${TIME}" \
+            --repo "${{ github.repository }}" \
+            --title "Mi-6.12-GKI ${FULL_VERSION}" \
+            --notes-file release_notes.md \
+            release_zips/AnyKernel3_Mi_*.zip

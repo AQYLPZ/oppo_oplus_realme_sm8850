@@ -1,0 +1,5 @@
+out/
+kernel_workspace/
+*.zip
+!zram.zip
+*.log
